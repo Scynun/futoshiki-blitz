@@ -1,9 +1,11 @@
+# Futoshiki solver: bitmask domains, queue propagation (singleton peer
+# elimination + inequality arc trimming), hidden singles tracked
+# incrementally per unit/value in cx (count*8 + xor of cell positions,
+# so a count dropping to 1 names the sole cell in O(1)), MRV search.
 import os
 import sys
 
 _CACHE = {}
-# For a domain mask d (bits of values 1..8): _SUCC[d] = values > min(d),
-# _PRED[d] = values < max(d). Arc revision for a < b in one table lookup.
 _SUCC = [0] * 256
 _PRED = [0] * 256
 for _d in range(1, 256):
@@ -11,6 +13,10 @@ for _d in range(1, 256):
     _hi = _d.bit_length()
     _SUCC[_d] = 0xFF & ~((1 << _lo) - 1)
     _PRED[_d] = (1 << (_hi - 1)) - 1
+_BITIDX = [0] * 256
+for _v in range(8):
+    _BITIDX[1 << _v] = _v
+_HIBIT = [1 << (_d.bit_length() - 1) if _d else 0 for _d in range(256)]
 
 
 def _structs(n):
@@ -18,120 +24,278 @@ def _structs(n):
     if s is None:
         full = (1 << n) - 1
         peers = []
-        cell_units = []
+        row_of = []
+        col_of = []
+        rbase = []
+        cbase = []
         for r in range(n):
             for c in range(n):
-                p = tuple([r * n + cc for cc in range(n) if cc != c] +
-                          [rr * n + c for rr in range(n) if rr != r])
-                peers.append(p)
-                cell_units.append((r, n + c))
-        units = [tuple(r * n + c for c in range(n)) for r in range(n)]
-        units += [tuple(r * n + c for r in range(n)) for c in range(n)]
-        s = (full, peers, units, cell_units)
+                peers.append(tuple([r * n + cc for cc in range(n) if cc != c] +
+                                   [rr * n + c for rr in range(n) if rr != r]))
+                row_of.append(r)
+                col_of.append(c)
+                rbase.append(r * n)
+                cbase.append((n + c) * n)
+        s = (full, peers, row_of, col_of, rbase, cbase)
         _CACHE[n] = s
     return s
 
 
-def solve_one(n, grid, ineq):
+def solve_one(n, nums, gp, kp, k):
     m = n * n
-    full, peers, units, cell_units = _structs(n)
+    full, peers, row_of, col_of, rbase, cbase = _structs(n)
     dom = [full] * m
+    # cx[unit*n+vi] = count*8 + xor of positions of cells in unit containing value vi+1
+    xor_all = 0
+    for i in range(n):
+        xor_all ^= i
+    cx = [n * 8 + xor_all] * (2 * n * n)
     queue = []
-    for i, v in enumerate(grid):
+    inq = bytearray(m)
+    for i in range(m):
+        v = nums[gp + i]
         if v:
-            dom[i] = 1 << (v - 1)
+            bit = 1 << (v - 1)
+            dom[i] = bit
             queue.append(i)
-    # adj[a] holds (b, True) for a < b and (a, False) on b's list.
+            inq[i] = 1
+            lost = full & ~bit
+            rb = rbase[i]
+            cb = cbase[i]
+            r = row_of[i]
+            c = col_of[i]
+            while lost:
+                b = lost & -lost
+                lost ^= b
+                vi = _BITIDX[b]
+                cx[rb + vi] = (cx[rb + vi] - 8) ^ c
+                cx[cb + vi] = (cx[cb + vi] - 8) ^ r
     adj = [[] for _ in range(m)]
-    seen = bytearray(m)
-    for i in queue:
-        seen[i] = 1
-    for a, b in ineq:
-        adj[a].append((b, True))
-        adj[b].append((a, False))
-        if not seen[a]:
-            seen[a] = 1
+    for t in range(k):
+        a = nums[kp + 4 * t] * n + nums[kp + 4 * t + 1]
+        b = nums[kp + 4 * t + 2] * n + nums[kp + 4 * t + 3]
+        adj[a].append(b)
+        adj[b].append(a + m)
+        if not inq[a]:
+            inq[a] = 1
             queue.append(a)
-        if not seen[b]:
-            seen[b] = 1
+        if not inq[b]:
+            inq[b] = 1
             queue.append(b)
 
-    def propagate(dom, queue, dirty):
-        # dirty: bytearray(2n) of units needing a hidden-single sweep.
-        inq = bytearray(m)
-        for i in queue:
-            inq[i] = 1
+    def propagate(dom, cx, queue, inq, hs, init_cell=-1, init_bit=0):
         succ_t = _SUCC
         pred_t = _PRED
-        while True:
-            while queue:
-                i = queue.pop()
-                inq[i] = 0
-                d = dom[i]
-                if d == 0:
-                    return None
-                if d & (d - 1) == 0:
-                    nd = ~d
-                    for p in peers[i]:
-                        dp = dom[p]
-                        if dp & d:
-                            dp &= nd
-                            if dp == 0:
+        peers_l = peers
+        adj_l = adj
+        rbase_l = rbase
+        cbase_l = cbase
+        row_l = row_of
+        col_l = col_of
+        bitidx = _BITIDX
+        hibit = _HIBIT
+        if init_cell >= 0:
+            p = init_cell
+            old = dom[p]
+            if old != init_bit:
+                dom[p] = init_bit
+                lost = old & ~init_bit
+                rb = rbase_l[p]
+                cb = cbase_l[p]
+                r = row_l[p]
+                c = col_l[p]
+                while lost:
+                    b = lost & -lost
+                    lost ^= b
+                    vi = bitidx[b]
+                    idx = rb + vi
+                    val = (cx[idx] - 8) ^ c
+                    cx[idx] = val
+                    if val < 16:
+                        if val < 8:
+                            return None
+                        s2 = r * n + (val & 7)
+                        if dom[s2] != b:
+                            hs.append((s2 << 3) | vi)
+                    idx = cb + vi
+                    val = (cx[idx] - 8) ^ r
+                    cx[idx] = val
+                    if val < 16:
+                        if val < 8:
+                            return None
+                        s2 = (val & 7) * n + c
+                        if dom[s2] != b:
+                            hs.append((s2 << 3) | vi)
+                if not inq[p]:
+                    inq[p] = 1
+                    queue.append(p)
+        while queue or hs:
+            while hs:
+                code = hs.pop()
+                s = code >> 3
+                b = 1 << (code & 7)
+                old = dom[s]
+                if old != b:
+                    if b == 0:
+                        return None
+                    dom[s] = b
+                    lost = old & ~b
+                    edge_lost = lost & ((old & -old) | hibit[old])
+                    rb = rbase_l[s]
+                    cb = cbase_l[s]
+                    r = row_l[s]
+                    c = col_l[s]
+                    while lost:
+                        b = lost & -lost
+                        lost ^= b
+                        vi = bitidx[b]
+                        idx = rb + vi
+                        val = (cx[idx] - 8) ^ c
+                        cx[idx] = val
+                        if val < 16:
+                            if val < 8:
                                 return None
-                            dom[p] = dp
-                            ru, cu = cell_units[p]
-                            dirty[ru] = 1
-                            dirty[cu] = 1
-                            if not inq[p]:
-                                inq[p] = 1
-                                queue.append(p)
-                for j, is_succ in adj[i]:
+                            s2 = r * n + (val & 7)
+                            if dom[s2] != b:
+                                hs.append((s2 << 3) | vi)
+                        idx = cb + vi
+                        val = (cx[idx] - 8) ^ r
+                        cx[idx] = val
+                        if val < 16:
+                            if val < 8:
+                                return None
+                            s2 = (val & 7) * n + c
+                            if dom[s2] != b:
+                                hs.append((s2 << 3) | vi)
+                    if not inq[s]:
+                        inq[s] = 1
+                        queue.append(s)
+            if not queue:
+                break
+            i = queue.pop()
+            inq[i] = 0
+            d = dom[i]
+            if d == 0:
+                return None
+            if d & (d - 1) == 0:
+                nd = ~d
+                vi = bitidx[d]
+                for p in peers_l[i]:
+                    dp = dom[p]
+                    if dp & d:
+                        new = dp & nd
+                        if new == 0:
+                            return None
+                        dom[p] = new
+                        r = row_l[p]
+                        c = col_l[p]
+                        idx = rbase_l[p] + vi
+                        val = (cx[idx] - 8) ^ c
+                        cx[idx] = val
+                        if val < 16:
+                            if val < 8:
+                                return None
+                            s2 = r * n + (val & 7)
+                            if dom[s2] != d:
+                                hs.append((s2 << 3) | vi)
+                        idx = cbase_l[p] + vi
+                        val = (cx[idx] - 8) ^ r
+                        cx[idx] = val
+                        if val < 16:
+                            if val < 8:
+                                return None
+                            s2 = (val & 7) * n + c
+                            if dom[s2] != d:
+                                hs.append((s2 << 3) | vi)
+                        if not inq[p] and (new & (new - 1) == 0
+                                           or d == (dp & -dp)
+                                           or d == hibit[dp]):
+                            inq[p] = 1
+                            queue.append(p)
+            sm = succ_t[d]
+            pm = pred_t[d]
+            for e in adj_l[i]:
+                if e < m:
+                    dj = dom[e]
+                    nj = dj & sm
+                    if nj != dj:
+                        if nj == 0:
+                            return None
+                        dom[e] = nj
+                        lost = dj & ~nj
+                        edge_lost = lost & ((dj & -dj) | hibit[dj])
+                        rb = rbase_l[e]
+                        cb = cbase_l[e]
+                        r = row_l[e]
+                        c = col_l[e]
+                        while lost:
+                            b = lost & -lost
+                            lost ^= b
+                            vi = bitidx[b]
+                            idx = rb + vi
+                            val = (cx[idx] - 8) ^ c
+                            cx[idx] = val
+                            if val < 16:
+                                if val < 8:
+                                    return None
+                                s2 = r * n + (val & 7)
+                                if dom[s2] != b:
+                                    hs.append((s2 << 3) | vi)
+                            idx = cb + vi
+                            val = (cx[idx] - 8) ^ r
+                            cx[idx] = val
+                            if val < 16:
+                                if val < 8:
+                                    return None
+                                s2 = (val & 7) * n + c
+                                if dom[s2] != b:
+                                    hs.append((s2 << 3) | vi)
+                        if not inq[e] and (nj & (nj - 1) == 0 or edge_lost):
+                            inq[e] = 1
+                            queue.append(e)
+                else:
+                    j = e - m
                     dj = dom[j]
-                    nj = dj & (succ_t[d] if is_succ else pred_t[d])
+                    nj = dj & pm
                     if nj != dj:
                         if nj == 0:
                             return None
                         dom[j] = nj
-                        ru, cu = cell_units[j]
-                        dirty[ru] = 1
-                        dirty[cu] = 1
-                        if not inq[j]:
+                        lost = dj & ~nj
+                        edge_lost = lost & ((dj & -dj) | hibit[dj])
+                        rb = rbase_l[j]
+                        cb = cbase_l[j]
+                        r = row_l[j]
+                        c = col_l[j]
+                        while lost:
+                            b = lost & -lost
+                            lost ^= b
+                            vi = bitidx[b]
+                            idx = rb + vi
+                            val = (cx[idx] - 8) ^ c
+                            cx[idx] = val
+                            if val < 16:
+                                if val < 8:
+                                    return None
+                                s2 = r * n + (val & 7)
+                                if dom[s2] != b:
+                                    hs.append((s2 << 3) | vi)
+                            idx = cb + vi
+                            val = (cx[idx] - 8) ^ r
+                            cx[idx] = val
+                            if val < 16:
+                                if val < 8:
+                                    return None
+                                s2 = (val & 7) * n + c
+                                if dom[s2] != b:
+                                    hs.append((s2 << 3) | vi)
+                        if not inq[j] and (nj & (nj - 1) == 0 or edge_lost):
                             inq[j] = 1
                             queue.append(j)
-            # Hidden singles, only in units where a domain shrank.
-            for u in range(2 * n):
-                if not dirty[u]:
-                    continue
-                dirty[u] = 0
-                unit = units[u]
-                once = 0
-                twice = 0
-                for i in unit:
-                    d = dom[i]
-                    twice |= once & d
-                    once |= d
-                if once != full:
-                    return None
-                hs = once & ~twice
-                while hs:
-                    bit = hs & -hs
-                    hs ^= bit
-                    for i in unit:
-                        if dom[i] & bit:
-                            if dom[i] != bit:
-                                dom[i] = bit
-                                ru, cu = cell_units[i]
-                                dirty[ru] = 1
-                                dirty[cu] = 1
-                                if not inq[i]:
-                                    inq[i] = 1
-                                    queue.append(i)
-                            break
-            if not queue:
-                return dom
+        return dom
 
-    def search(dom, queue, dirty):
-        dom = propagate(dom, queue, dirty)
+    def search(dom, cx, queue, inq, hs, init_cell=-1, init_bit=0):
+        dom = propagate(dom, cx, queue, inq, hs, init_cell, init_bit)
         if dom is None:
             return None
         best = -1
@@ -146,21 +310,20 @@ def solve_one(n, grid, ineq):
         if best < 0:
             return dom
         d = dom[best]
-        ru, cu = cell_units[best]
         while d:
             bit = d & -d
             d ^= bit
-            nd = dom[:]
-            nd[best] = bit
-            dirty = bytearray(2 * n)
-            dirty[ru] = 1
-            dirty[cu] = 1
-            r = search(nd, [best], dirty)
+            r = search(dom.copy(), cx.copy(), queue, inq, hs, best, bit)
+            if r is None:
+                for qi in queue:
+                    inq[qi] = 0
+                queue.clear()
+                hs.clear()
             if r is not None:
                 return r
         return None
 
-    sol = search(dom, queue, bytearray(b"\x01") * (2 * n))
+    sol = search(dom, cx, queue, inq, [])
     return [d.bit_length() for d in sol]
 
 
@@ -175,14 +338,8 @@ def solve(data):
         k = nums[p + 1]
         p += 2
         m = n * n
-        grid = nums[p:p + m]
-        p += m
-        ineq = []
-        for _ in range(k):
-            ineq.append((nums[p] * n + nums[p + 1],
-                         nums[p + 2] * n + nums[p + 3]))
-            p += 4
-        sol = solve_one(n, grid, ineq)
+        sol = solve_one(n, nums, p, p + m, k)
+        p += m + 4 * k
         for r in range(n):
             out.append(" ".join(map(str, sol[r * n:(r + 1) * n])))
     return ("\n".join(out) + "\n").encode()
