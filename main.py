@@ -2,6 +2,8 @@
 # elimination + inequality arc trimming), hidden singles tracked
 # incrementally per unit/value in cx (count*8 + xor of cell positions,
 # so a count dropping to 1 names the sole cell in O(1)), MRV search.
+# v3: per-cell/value meta tuples precomputed in _structs so the shrink
+# loops do no index arithmetic; dead work removed from propagate.
 import os
 import sys
 
@@ -17,6 +19,7 @@ _BITIDX = [0] * 256
 for _v in range(8):
     _BITIDX[1 << _v] = _v
 _HIBIT = [1 << (_d.bit_length() - 1) if _d else 0 for _d in range(256)]
+_POP = [bin(_d).count('1') for _d in range(256)]
 
 
 def _structs(n):
@@ -28,7 +31,9 @@ def _structs(n):
         col_of = []
         rbase = []
         cbase = []
+        meta = []
         for r in range(n):
+            rowcells = tuple(r * n + t for t in range(n))
             for c in range(n):
                 peers.append(tuple([r * n + cc for cc in range(n) if cc != c] +
                                    [rr * n + c for rr in range(n) if rr != r]))
@@ -36,14 +41,17 @@ def _structs(n):
                 col_of.append(c)
                 rbase.append(r * n)
                 cbase.append((n + c) * n)
-        s = (full, peers, row_of, col_of, rbase, cbase)
+                colcells = tuple(t * n + c for t in range(n))
+                meta.append(tuple((r * n + vi, (n + c) * n + vi, c, r,
+                                   rowcells, colcells) for vi in range(n)))
+        s = (full, peers, row_of, col_of, rbase, cbase, meta)
         _CACHE[n] = s
     return s
 
 
 def solve_one(n, nums, gp, kp, k):
     m = n * n
-    full, peers, row_of, col_of, rbase, cbase = _structs(n)
+    full, peers, row_of, col_of, rbase, cbase, meta = _structs(n)
     dom = [full] * m
     # cx[unit*n+vi] = count*8 + xor of positions of cells in unit containing value vi+1
     xor_all = 0
@@ -60,16 +68,13 @@ def solve_one(n, nums, gp, kp, k):
             queue.append(i)
             inq[i] = 1
             lost = full & ~bit
-            rb = rbase[i]
-            cb = cbase[i]
-            r = row_of[i]
-            c = col_of[i]
+            info = meta[i]
             while lost:
                 b = lost & -lost
                 lost ^= b
-                vi = _BITIDX[b]
-                cx[rb + vi] = (cx[rb + vi] - 8) ^ c
-                cx[cb + vi] = (cx[cb + vi] - 8) ^ r
+                ridx, cidx, c, r, _rc, _cc = info[_BITIDX[b]]
+                cx[ridx] = (cx[ridx] - 8) ^ c
+                cx[cidx] = (cx[cidx] - 8) ^ r
     adj = [[] for _ in range(m)]
     for t in range(k):
         a = nums[kp + 4 * t] * n + nums[kp + 4 * t + 1]
@@ -88,38 +93,31 @@ def solve_one(n, nums, gp, kp, k):
         pred_t = _PRED
         peers_l = peers
         adj_l = adj
-        rbase_l = rbase
-        cbase_l = cbase
-        row_l = row_of
-        col_l = col_of
         bitidx = _BITIDX
         hibit = _HIBIT
+        meta_l = meta
         if init_cell >= 0:
             p = init_cell
             old = dom[p]
             if old != init_bit:
                 dom[p] = init_bit
                 lost = old & ~init_bit
-                rb = rbase_l[p]
-                cb = cbase_l[p]
-                r = row_l[p]
-                c = col_l[p]
+                info = meta_l[p]
                 while lost:
                     b = lost & -lost
                     lost ^= b
                     vi = bitidx[b]
-                    idx = rb + vi
-                    val = (cx[idx] - 8) ^ c
-                    cx[idx] = val
+                    ridx, cidx, c, r, rowcells, colcells = info[vi]
+                    val = (cx[ridx] - 8) ^ c
+                    cx[ridx] = val
                     if val < 16:
                         if val < 8:
                             return None
-                        s2 = r * n + (val & 7)
+                        s2 = rowcells[val & 7]
                         if dom[s2] != b:
                             hs.append((s2 << 3) | vi)
-                    idx = cb + vi
-                    val = (cx[idx] - 8) ^ r
-                    cx[idx] = val
+                    val = (cx[cidx] - 8) ^ r
+                    cx[cidx] = val
                     if val < 16:
                         if val < 8:
                             return None
@@ -136,31 +134,24 @@ def solve_one(n, nums, gp, kp, k):
                 b = 1 << (code & 7)
                 old = dom[s]
                 if old != b:
-                    if b == 0:
-                        return None
                     dom[s] = b
                     lost = old & ~b
-                    edge_lost = lost & ((old & -old) | hibit[old])
-                    rb = rbase_l[s]
-                    cb = cbase_l[s]
-                    r = row_l[s]
-                    c = col_l[s]
+                    info = meta_l[s]
                     while lost:
                         b = lost & -lost
                         lost ^= b
                         vi = bitidx[b]
-                        idx = rb + vi
-                        val = (cx[idx] - 8) ^ c
-                        cx[idx] = val
+                        ridx, cidx, c, r, rowcells, colcells = info[vi]
+                        val = (cx[ridx] - 8) ^ c
+                        cx[ridx] = val
                         if val < 16:
                             if val < 8:
                                 return None
-                            s2 = r * n + (val & 7)
+                            s2 = rowcells[val & 7]
                             if dom[s2] != b:
                                 hs.append((s2 << 3) | vi)
-                        idx = cb + vi
-                        val = (cx[idx] - 8) ^ r
-                        cx[idx] = val
+                        val = (cx[cidx] - 8) ^ r
+                        cx[cidx] = val
                         if val < 16:
                             if val < 8:
                                 return None
@@ -187,24 +178,21 @@ def solve_one(n, nums, gp, kp, k):
                         if new == 0:
                             return None
                         dom[p] = new
-                        r = row_l[p]
-                        c = col_l[p]
-                        idx = rbase_l[p] + vi
-                        val = (cx[idx] - 8) ^ c
-                        cx[idx] = val
+                        ridx, cidx, c, r, rowcells, colcells = meta_l[p][vi]
+                        val = (cx[ridx] - 8) ^ c
+                        cx[ridx] = val
                         if val < 16:
                             if val < 8:
                                 return None
-                            s2 = r * n + (val & 7)
+                            s2 = rowcells[val & 7]
                             if dom[s2] != d:
                                 hs.append((s2 << 3) | vi)
-                        idx = cbase_l[p] + vi
-                        val = (cx[idx] - 8) ^ r
-                        cx[idx] = val
+                        val = (cx[cidx] - 8) ^ r
+                        cx[cidx] = val
                         if val < 16:
                             if val < 8:
                                 return None
-                            s2 = (val & 7) * n + c
+                            s2 = colcells[val & 7]
                             if dom[s2] != d:
                                 hs.append((s2 << 3) | vi)
                         if not inq[p] and (new & (new - 1) == 0
@@ -212,9 +200,12 @@ def solve_one(n, nums, gp, kp, k):
                                            or d == hibit[dp]):
                             inq[p] = 1
                             queue.append(p)
+            adj_i = adj_l[i]
+            if not adj_i:
+                continue
             sm = succ_t[d]
             pm = pred_t[d]
-            for e in adj_l[i]:
+            for e in adj_i:
                 if e < m:
                     dj = dom[e]
                     nj = dj & sm
@@ -224,26 +215,22 @@ def solve_one(n, nums, gp, kp, k):
                         dom[e] = nj
                         lost = dj & ~nj
                         edge_lost = lost & ((dj & -dj) | hibit[dj])
-                        rb = rbase_l[e]
-                        cb = cbase_l[e]
-                        r = row_l[e]
-                        c = col_l[e]
+                        info = meta_l[e]
                         while lost:
                             b = lost & -lost
                             lost ^= b
                             vi = bitidx[b]
-                            idx = rb + vi
-                            val = (cx[idx] - 8) ^ c
-                            cx[idx] = val
+                            ridx, cidx, c, r, rowcells, colcells = info[vi]
+                            val = (cx[ridx] - 8) ^ c
+                            cx[ridx] = val
                             if val < 16:
                                 if val < 8:
                                     return None
-                                s2 = r * n + (val & 7)
+                                s2 = rowcells[val & 7]
                                 if dom[s2] != b:
                                     hs.append((s2 << 3) | vi)
-                            idx = cb + vi
-                            val = (cx[idx] - 8) ^ r
-                            cx[idx] = val
+                            val = (cx[cidx] - 8) ^ r
+                            cx[cidx] = val
                             if val < 16:
                                 if val < 8:
                                     return None
@@ -263,26 +250,22 @@ def solve_one(n, nums, gp, kp, k):
                         dom[j] = nj
                         lost = dj & ~nj
                         edge_lost = lost & ((dj & -dj) | hibit[dj])
-                        rb = rbase_l[j]
-                        cb = cbase_l[j]
-                        r = row_l[j]
-                        c = col_l[j]
+                        info = meta_l[j]
                         while lost:
                             b = lost & -lost
                             lost ^= b
                             vi = bitidx[b]
-                            idx = rb + vi
-                            val = (cx[idx] - 8) ^ c
-                            cx[idx] = val
+                            ridx, cidx, c, r, rowcells, colcells = info[vi]
+                            val = (cx[ridx] - 8) ^ c
+                            cx[ridx] = val
                             if val < 16:
                                 if val < 8:
                                     return None
-                                s2 = r * n + (val & 7)
+                                s2 = rowcells[val & 7]
                                 if dom[s2] != b:
                                     hs.append((s2 << 3) | vi)
-                            idx = cb + vi
-                            val = (cx[idx] - 8) ^ r
-                            cx[idx] = val
+                            val = (cx[cidx] - 8) ^ r
+                            cx[cidx] = val
                             if val < 16:
                                 if val < 8:
                                     return None
@@ -300,8 +283,9 @@ def solve_one(n, nums, gp, kp, k):
             return None
         best = -1
         best_cnt = n + 1
+        pop = _POP
         for i in range(m):
-            c = dom[i].bit_count()
+            c = pop[dom[i]]
             if 1 < c < best_cnt:
                 best_cnt = c
                 best = i
